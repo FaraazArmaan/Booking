@@ -1,0 +1,348 @@
+# Handoff — ExSol Platform: Module Implementation
+
+**Next session:** Implement E (ExSol) modules step-by-step in claude-code, one at a time, user-guided. Build order: **User DB → Login → Calendar → Payment.**
+
+**User context:** Operator/architect (not a developer). Previously ran a small marketing agency. New role at ExSol is to *think in systems and design modules*, not to be a coding grunt. Will direct claude-code rather than be directed by it. All design decisions are owned by the user; claude-code executes.
+
+---
+
+## 1. The platform (one-paragraph context)
+
+E (ExSol) is a multi-tenant platform that **collects each client business's product/service data once** and reuses that data to (a) push products across online channels (WhatsApp, Meta, Amazon), (b) run the business via an ERP, and (c) generate the client's customer-facing sites (Ecommerce / Catalog / Portfolio / Booking). The architectural spine is *"collect once, reuse everywhere."*
+
+**System view (6 systems):**
+1. IAMS — identity & access (split internally into Login + User DB submodules)
+2. Data Collection App — onboarding capture
+3. The Spine — canonical data store + API
+4. ERP — operations (13 modules live inside as sub-level)
+5. Channel Publishing — pushes Listings to WhatsApp / Meta / Amazon
+6. Site Generator — emits the 4 site types
+
+**Architectural stance:** Modules are headless / API-first (the "camera + interchangeable bodies" pattern). The Booking engine knows nothing about doctors, hospitals, salons — only generic `Resource`, `Customer`, `Booking`.
+
+---
+
+## 2. Strategic decisions made (locked in)
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | **Listings, not Products.** Listings are typed: `sellable` / `bookable` / `display-only`. Universal fields (name, photos, description, category, `client_id`) + type-specific fields. | A portfolio piece is not a product. Flat "Product" model breaks for Portfolio + Booking sites. |
+| D2 | **One `User` table typed by `role`** — not four. Roles: `admin`, `owner`, `manager`, `employee`, `customer`. | Same shape, different permissions. Four tables = 4× bugs. |
+| D3 | **Hard tenant isolation (Option A).** Each shop's customers are scoped to that shop. Every Customer/Employee/Booking/Resource row carries `tenant_id`; all queries auto-filter on it. | Chosen for simplicity + GDPR cleanliness over Hybrid. (See Open Question O1 below — boss must confirm strategic intent.) |
+| D4 | **Booking flow: slot-first, then sign-in, then optional payment.** | Conversion UX; industry standard (Calendly, OpenTable). |
+| D5 | **No "ghost user."** Booking has nullable `user_id` until sign-in attaches it. | Simpler than creating fake users; one nullable FK. |
+| D6 | **Slot locking via DB constraint:** `UNIQUE (resource_id, starts_at)` on confirmed bookings. | DB-level prevents race conditions under concurrency. |
+| D7 | **Sessions server-side & revocable** (token hashed in DB). Not stateless JWTs. | Allows immediate logout / forced revocation. |
+| D8 | **Passwords: argon2id.** Never plaintext. | Modern standard. |
+| D9 | **Google OAuth via a maintained library** — do not hand-roll OAuth. | OAuth is full of subtle vulnerabilities. |
+| D10 | **Headless modules.** Each module exposes API + thin SDK; the ERP web app provides today's UI. | Lets future hosts (mobile, WhatsApp bot, embedded widgets) reuse the same engines. |
+| D11 | **Payment provider: Razorpay** (when implemented). Toggled per-tenant in Owner settings. | User is in India; Razorpay is the local standard. |
+| D12 | **Role-bucketed folder structure across every module.** Inside each module: `{module}/customer/`, `{module}/admin/`, `{module}/owner/`, `{module}/employee/`, `{module}/manager/` (where applicable), plus `{module}/shared/` for cross-role helpers. Migrations are NOT role-bucketed (schema is tenant-scoped, not role-scoped). | Lets modules be combined or hosted side-by-side without naming collisions or layout drift; reading any module feels structurally identical. Added 2026-05-25. |
+
+---
+
+## 3. Module specs (in build order)
+
+### Module 1 — User Database (build first; everything else depends on it)
+
+**Purpose:** The identity store. Holds Tenants, Users, AuthMethods, and the relationships between them.
+
+**Entities:**
+
+```
+Tenant {
+  id, name, business_type ('store'|'doctor'|'restaurant'|...),
+  settings_json (e.g., {"payments_enabled": false}),
+  created_at
+}
+
+User {
+  id, tenant_id (FK Tenant; null only for admin role),
+  email (unique within tenant_id),
+  phone, name,
+  role ('admin'|'owner'|'manager'|'employee'|'customer'),
+  created_at
+}
+
+AuthMethod {
+  id, user_id (FK User),
+  type ('email'|'google'|'phone'),
+  provider_uid (e.g., google sub claim),
+  secret_hash (argon2id; null for OAuth methods),
+  created_at
+}
+
+Session {
+  id, user_id, token_hash, expires_at,
+  ip, user_agent, created_at
+}
+
+-- Placeholder for future O1 resolution (Hybrid model):
+Person {  -- ship as empty/unused for now; costs nothing
+  id, email, phone, name, created_at
+}
+-- If O1 lands on Hybrid later: User.person_id FK Person added.
+```
+
+**Critical invariant (write into every query layer):**
+> *Every read/write on User, AuthMethod, Booking, Resource, AvailabilityRule MUST filter by the caller's `tenant_id`. No exceptions. Implement as a query-layer middleware so individual queries can't forget.*
+
+**Capabilities (API):**
+```
+createTenant(name, business_type) → Tenant
+findUserByEmail(tenant_id, email) → User?
+verifyPassword(user, plaintext) → bool
+createUser(tenant_id, email, hash, role) → User
+linkAuthMethod(user, provider, provider_uid) → ok
+getUserById(id) → User
+updateProfile(user, fields) → ok
+listUsersByTenant(tenant_id, filters) → [User]
+```
+
+**Scope today:** Schema + the capabilities above + admin seed script.
+**Deferred:** Person/Hybrid wiring, audit log, impersonation, soft-delete.
+
+---
+
+### Module 2 — Login (IAMS)
+
+**Purpose:** Authenticate any person against any tenant, issue a session, expose `me()`.
+
+**Capabilities (API):**
+```
+POST /auth/signup        (email, password)        → User
+POST /auth/signin        (email, password)        → Session
+POST /auth/signin/google (oauth_code)             → Session
+POST /auth/signout       (session)                → ok
+POST /auth/password/change (old, new)             → ok
+GET  /auth/me            (session)                → User + permissions
+```
+
+**Flow — email signin:**
+1. Client POST /signin {email, password}
+2. Auth API: find User by email (auto-scoped to tenant via subdomain or header)
+3. Verify password (argon2id)
+4. Create Session row
+5. Return {session_token, user}
+
+**Security rules — DO NOT VIOLATE:**
+- **No user enumeration.** "Invalid email or password" — same message for both. Same response time (use constant-time compare). Never auto-route failed login to signup.
+- **Forgot-password (when implemented):** *"If an account exists for that email, we sent a link."* Never confirm existence.
+- **Constant-time password comparison.** Library handles this; don't compare strings manually.
+- **Rate-limit** signin attempts per email + per IP.
+
+**Scope today:**
+- Email signup/signin
+- Google signin
+- Signout
+- `me()` endpoint
+- Change password
+- Wired end-to-end for Admin + Owner roles
+
+**Deferred:** Password reset email, invitations (employee/customer), phone OTP, 2FA, impersonation.
+
+---
+
+### Module 3 — Calendar / Booking
+
+**Purpose:** Owner defines bookable resources + availability; customers pick free slots; system creates bookings.
+
+**Entities:**
+
+```
+Resource {
+  id, tenant_id, name, duration_minutes,
+  created_at
+}
+
+AvailabilityRule {
+  id, resource_id, weekday (0-6),
+  start_time, end_time,   -- in tenant's timezone
+  created_at
+}
+
+Booking {
+  id, tenant_id, resource_id,
+  user_id (NULLABLE until sign-in attaches it),
+  starts_at, ends_at,     -- stored UTC
+  status ('tentative'|'pending_payment'|'confirmed'|'cancelled'|'expired'),
+  expires_at,             -- for tentative holds; ~10min TTL
+  payment_id (FK PaymentIntent, nullable),
+  created_at
+}
+
+-- DB constraint:
+UNIQUE (resource_id, starts_at) WHERE status IN ('confirmed', 'paid')
+```
+
+**Booking state machine:**
+```
+            (slot picked, anonymous)
+                   │
+                   ▼
+              ┌─────────────┐  TTL expires
+              │  tentative  ├────────────► expired
+              └──────┬──────┘
+                     │ user signs in
+       ┌─────────────┴──────────────┐
+       │                            │
+  payments OFF                  payments ON
+       │                            │
+       ▼                            ▼
+  ┌───────────┐              ┌─────────────────┐
+  │ confirmed │              │ pending_payment │
+  └───────────┘              └────────┬────────┘
+                                      │ webhook success
+                                      ▼
+                                 ┌───────────┐
+                                 │ confirmed │
+                                 └───────────┘
+       │
+       │ owner/customer cancels
+       ▼
+  ┌───────────┐
+  │ cancelled │
+  └───────────┘
+```
+
+**Two flows to build:**
+
+**(A) Owner setup flow:**
+1. Owner → Settings → Booking
+2. Add Resource (name, duration)
+3. Set AvailabilityRules (weekly schedule)
+4. Toggle `tenant.settings.payments_enabled`
+
+**(B) Customer book flow:**
+1. Customer views calendar of free slots (compute = AvailabilityRule minus existing confirmed Bookings)
+2. Click slot → create Booking with `status=tentative`, `expires_at=now+10min`, `user_id=NULL`
+3. Prompt sign-in (slot is held)
+4. After sign-in: set `user_id`. If payments off → `confirmed`. If on → `pending_payment` + Razorpay redirect.
+5. Razorpay webhook → `confirmed` on success / `expired` on abandon.
+6. Confirmation email sent (when entering `confirmed`).
+
+**Timezone rules:**
+- Store all `starts_at`/`ends_at` in **UTC**.
+- Display in the tenant's timezone (store `Tenant.timezone`).
+- `AvailabilityRule.start_time`/`end_time` are in the tenant's local timezone (interpret on read).
+
+**Slot computation:** Pure function `freeSlots(resource_id, date_range) → [slot]`. Should be a single SQL query joining AvailabilityRule and Bookings.
+
+**Background job:** TTL sweeper — every 1 min, set `status=expired` on tentative bookings past `expires_at`.
+
+**Scope today:**
+- Tables + constraint
+- Owner can define one Resource + weekly hours
+- Customer-facing calendar (free slots query working)
+- Booking creates row with 10-min hold; sign-in attaches user
+- Confirmation email on confirm (no `.ics` yet)
+- Payment toggle visible in settings (inert)
+
+**Deferred:** Razorpay wiring, `.ics` attachment, reminder emails, cancellation UI, multi-resource per tenant, buffers between slots, recurring bookings, timezone-aware customer display polish.
+
+---
+
+### Module 4 — Payment
+
+**Purpose:** When `tenant.settings.payments_enabled = true`, gate the booking confirmation behind a successful Razorpay payment.
+
+**Entities:**
+
+```
+PaymentIntent {
+  id, tenant_id, booking_id,
+  provider ('razorpay'),
+  provider_payment_id,
+  amount_minor, currency,
+  status ('created'|'authorized'|'captured'|'failed'|'refunded'),
+  created_at, updated_at
+}
+```
+
+**Flow:**
+1. Booking enters `pending_payment` → create PaymentIntent → return Razorpay order_id to frontend
+2. Frontend → Razorpay checkout
+3. On success: Razorpay → webhook → verify signature → set PaymentIntent status, transition Booking → `confirmed`
+4. On failure/timeout: Booking → `expired` (frees the slot)
+
+**Security:** Verify webhook signature with Razorpay's documented HMAC method. Never trust the client redirect alone — webhook is the source of truth.
+
+**Scope today:** NOT IMPLEMENTED. Toggle exists in Settings; flag passes through to Booking module's state machine, which short-circuits to `confirmed` when off.
+
+**Deferred:** Razorpay live integration, refunds, partial captures, multi-provider abstraction.
+
+---
+
+## 4. Cross-cutting concerns (apply to every module)
+
+- **Multi-tenancy:** Every row except Tenant has `tenant_id`. Query layer auto-filters. Add a test that proves Tenant A cannot read Tenant B's data via any endpoint.
+- **Migrations:** Each schema change is a versioned migration file; never edit a deployed migration.
+- **Secrets:** All keys (Razorpay, Google OAuth, SMTP) in environment variables; never committed.
+- **Logging:** Log every auth event (signin, signout, password change). Redact tokens & passwords.
+- **Error responses:** Generic errors to clients; detailed errors to server logs only.
+- **Folder structure (D12):** Each module's source tree is bucketed by role — `{module}/customer/`, `{module}/admin/`, `{module}/owner/`, `{module}/employee/` (+ `manager/` where applicable), plus `{module}/shared/` for cross-role code. Migrations are exempt (schema is global per tenant, not per role).
+
+---
+
+## 5. Open questions — confirm with boss BEFORE coding (or in parallel)
+
+| # | Question | Why it matters now |
+|---|---|---|
+| O1 | **Customer model:** Are E's end-customers "customers of Shop X" (siloed) or "E users who book at any business" (network)? Choosing Hybrid changes the schema. | Decides whether `Person` table is just a placeholder or load-bearing. |
+| O2 | Does an Admin need to **impersonate** an Owner for support? | Touches session model + audit. |
+| O3 | **Session lengths:** propose Customer 30d, Owner/Employee 12h, Admin 4h. Confirm? | Set defaults now or refactor later. |
+| O4 | **Booking confirmation email:** customer only, or also the Owner? | Email templating decision. |
+| O5 | Preferred transactional email provider (Resend / Postmark / SES)? | Pick one and configure once. |
+
+If the boss doesn't answer before coding starts, code with the **recommendations** above and flag them as "assumed pending O1–O5 confirmation."
+
+---
+
+## 6. Whiteboards (reference — owned by user)
+
+User has two physical whiteboards (Goodnotes):
+- **E-wide whiteboard** (strategic, evolves over the week): Data Collection App → ERP (13 modules) → 4 site products.
+- **Per-module whiteboard** for Login + Calendar (with explicit Decisions / Open-Questions / Scope-Today columns being added).
+
+These whiteboards are the source of truth for design. Implementation must match them; if implementation reveals a gap, update the whiteboard *first*, then code.
+
+---
+
+## 7. Operating rhythm
+
+The user works as architect, not coder. The rhythm for every module:
+
+1. **Whiteboard the module** (purpose, personas, entities, capabilities, flows, decisions, open questions, scope today/deferred).
+2. **Email boss** with whiteboard + smart questions.
+3. **Then open claude-code** and direct the implementation, decision by decision.
+4. **End-of-day report:** what shipped, what was deferred (with reasons), what's blocked on boss.
+
+claude-code's job: execute decisions the user has already made on the whiteboard. claude-code's job is NOT to make architectural calls — if it wants to, the user must whiteboard it first.
+
+---
+
+## 8. Suggested skills for the next session
+
+- **`superpowers:test-driven-development`** — every module gets characterization tests; especially important for multi-tenancy isolation (write the test that proves Tenant A can't read Tenant B before the feature is "done").
+- **`superpowers:writing-plans`** — before each module, produce a written plan from the whiteboard.
+- **`superpowers:verification-before-completion`** — verify each module end-to-end (signup → signin → tenant isolation → book a slot → confirmation email) before declaring "done." Evidence before assertion.
+- **`grill-me`** (this skill) — pull this skill back in whenever a new design decision surfaces that wasn't on the whiteboard.
+- **`supabase:supabase-postgres-best-practices`** — if using Postgres/Supabase, apply the schema patterns (RLS for tenant isolation could be considered as an additional safety net beyond app-layer filtering).
+
+---
+
+## 9. First-step prompt to use in fresh claude-code session
+
+```
+Read /tmp/handoff-exsol-modules.md. We are building the User Database
+module first (Module 1 in the handoff). I am the architect; you implement
+under my direction. Before any code, propose the exact migration file(s)
+you intend to create — schema only, no app code yet. Show me the SQL.
+I will approve or correct. Then we proceed table by table.
+```
+
+This forces claude-code to start with schema (not app code) and to wait for explicit approval — preserving the "architect directs grunt" relationship.
+
+---
+
+*Generated from the design conversation. The user owns every decision in this document. If anything here doesn't match the whiteboard, the whiteboard wins — update this doc.*
