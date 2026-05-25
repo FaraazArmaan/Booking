@@ -128,9 +128,9 @@ listMembersOfTenant(tenant_id, filters) → [User + role]
 **Scope today:** Schema + the capabilities above + admin seed script.
 **Deferred:** Person/Hybrid wiring, audit log, impersonation, soft-delete.
 
-**Status (2026-05-25, Pass 1 mid-flight — last commit `0dd4dbe`):**
+**Status (2026-05-25, Pass 1 mid-flight — last commit pending #11):**
 
-Schema absorption is **complete** and **migrated to Drizzle**. Foundation locked (`docs/foundation.md`) plus 5-pass plan (D16) and UI/role-gating decisions (D17, L1-L3). Pass 1 (signupAsOwner) is **5 of 10 tasks done**.
+Schema absorption is **complete** and **migrated to Drizzle**. Foundation locked (`docs/foundation.md`) plus 5-pass plan (D16) and UI/role-gating decisions (D17, L1-L3). Pass 1 (signupAsOwner) is **6 of 10 tasks done**.
 
 | Task | Status | Commit |
 |---|---|---|
@@ -139,12 +139,19 @@ Schema absorption is **complete** and **migrated to Drizzle**. Foundation locked
 | #8  Drizzle schema mirroring current Neon tables | ✓ | `263ac71` |
 | #9  drizzle-kit migration + parity check + Neon cutover | ✓ | `9231111` |
 | #10 src/lib/ scaffolding (db, errors, http, session, factories) | ✓ | `0dd4dbe` |
-| #11 IAMS facade + signupAsOwner service + policies | ⊠ next | — |
-| #12 signup route adapter (`app/api/v1/auth/signup`) | ⊠ blocked on #11 | — |
+| #11 IAMS facade + signupAsOwner service + policies | ✓ | pending commit |
+| #12 signup route adapter (`app/api/v1/auth/signup`) | ⊠ next | — |
 | #14 signup form UI + placeholder owner dashboard | ⊠ blocked on #12 | — |
 | #15 seed-admin script | ⊠ blocked on #10 | — |
 | #13 port 25 invariants + 6 must-pass signup tests to Vitest | ⊠ blocked on #14, #15 | — |
 | #16 manual e2e demo + acceptance review (Pass-1 gate) | ⊠ blocked on #13 | — |
+
+**Decisions resolved during #11 (2026-05-25):**
+- Password rules: length-only, min 8 / max 128. Centralized in `src/modules/iams/shared/policies.ts` (`assertPasswordStrength`).
+- Session echo in response body: metadata only (`{session: {id, expiresAt}}`). Raw token lives ONLY in the httpOnly cookie. Narrowed Foundation §3 wording inline.
+- `businessType`: closed Zod enum `store|doctor|restaurant|salon|other` (constant `BUSINESS_TYPES` in `src/modules/iams/shared/types.ts`). DB column stays open `text` — adding a value is a constant edit, no migration.
+- Tx FK strategy: app-side pre-generated UUIDs via `crypto.randomUUID()`. Lets Neon's HTTP transaction batch all 5 inserts into one roundtrip without needing CTE chaining.
+- Platform `src/lib/errors.ts` base classes widened `code` from inferred-literal to `code: string` so module-specific subclasses (`EmailAlreadyUsed extends ConflictError`, etc.) can override.
 
 **Current repo state (verified):**
 - `pnpm typecheck` / `pnpm lint` / `pnpm exec drizzle-kit check` all clean.
@@ -162,13 +169,18 @@ Schema absorption is **complete** and **migrated to Drizzle**. Foundation locked
 - `migrations/tests/invariants.sql` — preserved until #13 ports them to Vitest
 
 **Files that don't exist yet (Pass 1 remaining work):**
-- `src/modules/iams/shared/{errors,policies,repository,types}.ts`
-- `src/modules/iams/owner/signup-as-owner.ts`
-- `src/modules/iams/index.ts` (the D14 facade — exports only `signupAsOwner`)
 - `app/api/v1/auth/signup/route.ts`
 - `app/(auth)/signup/page.tsx` + `app/(owner)/dashboard/page.tsx`
 - `scripts/seed-admin.ts`
 - Any `*.test.ts` integration / unit / e2e files
+
+**Files added in #11 (verified `pnpm typecheck` + `pnpm lint` clean):**
+- `src/modules/iams/shared/errors.ts` — `EmailAlreadyUsed`, `WeakPassword`, `InvalidCredentials`, `SessionExpired`, `OAuthProviderError`, `TenantRequired`
+- `src/modules/iams/shared/types.ts` — `BUSINESS_TYPES` const + row aliases + `SignupAsOwnerInput`/`Result`
+- `src/modules/iams/shared/policies.ts` — `canPerform` (signup→true), `assertPasswordStrength`, length constants
+- `src/modules/iams/shared/repository.ts` — `insertSignupBundle(tx, args)` (5-row atomic insert with 23505 → `EmailAlreadyUsed` translation), `findUserByEmailLower(tx, email)`
+- `src/modules/iams/owner/signup-as-owner.ts` — the service (Zod schema + service function)
+- `src/modules/iams/index.ts` — D14 facade, exports only `signupAsOwner`/`signupAsOwnerSchema`/`BUSINESS_TYPES` + types
 
 **Next-session resume sequence — execute strictly in order:**
 1. **Re-orient:** read `docs/foundation.md` (the contract) and the most recent commits (`git log --oneline -10`).

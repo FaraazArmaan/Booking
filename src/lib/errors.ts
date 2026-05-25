@@ -34,49 +34,55 @@ export abstract class AppError extends Error {
 
 // ─── 9 base subclasses ─────────────────────────────────────────
 
+// NOTE on `code: string` (not a literal): each base class sets a default
+// code, but module-specific subclasses (e.g. EmailAlreadyUsed extends
+// ConflictError with code='EmailAlreadyUsed') need to override. TS only
+// permits override when the parent's property type is wide enough — so
+// these are `code: string`, not inferred-literal.
+
 export class BadRequestError extends AppError {
   readonly status = 400;
-  readonly code = 'BadRequest';
+  readonly code: string = 'BadRequest';
 }
 
 export class ValidationError extends AppError {
   readonly status = 400;
-  readonly code = 'Validation';
+  readonly code: string = 'Validation';
 }
 
 export class UnauthenticatedError extends AppError {
   readonly status = 401;
-  readonly code = 'Unauthenticated';
+  readonly code: string = 'Unauthenticated';
 }
 
 export class ForbiddenError extends AppError {
   readonly status = 403;
-  readonly code = 'Forbidden';
+  readonly code: string = 'Forbidden';
 }
 
 export class NotFoundError extends AppError {
   readonly status = 404;
-  readonly code = 'NotFound';
+  readonly code: string = 'NotFound';
 }
 
 export class ConflictError extends AppError {
   readonly status = 409;
-  readonly code = 'Conflict';
+  readonly code: string = 'Conflict';
 }
 
 export class MethodNotAllowedError extends AppError {
   readonly status = 405;
-  readonly code = 'MethodNotAllowed';
+  readonly code: string = 'MethodNotAllowed';
 }
 
 export class RateLimitedError extends AppError {
   readonly status = 429;
-  readonly code = 'RateLimited';
+  readonly code: string = 'RateLimited';
 }
 
 export class InternalError extends AppError {
   readonly status = 500;
-  readonly code = 'Internal';
+  readonly code: string = 'Internal';
 
   constructor(message = 'Internal error', details?: ErrorDetails) {
     super(message, details);

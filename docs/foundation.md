@@ -74,7 +74,7 @@ scripts/                     seed-admin, reset-dev, seed-demo
 - **Field naming:** camelCase on the wire, snake_case in the DB. Repository layer translates.
 - **Dates:** ISO 8601 UTC.
 - **Pagination:** cursor-based always. No offset/limit.
-- **Sessions:** delivered both ways — httpOnly + Secure + SameSite=Lax cookie *and* echoed in response body. Client may use either; cookie is the security primitive, body is for SPA convenience.
+- **Sessions:** delivered two ways. The httpOnly + Secure + SameSite=Lax cookie carries the signed raw session token — that is the authentication primitive. The response body echoes only session **metadata** (`session.id`, `session.expiresAt`); the raw token is NEVER serialized into JSON. (Narrowed 2026-05-25 with Pass-1 #11 — original wording read "echoed in response body," which conflicted with L2. The cookie remains the only place the raw token exists on the wire.)
 - **Status codes:** standard HTTP. **404 for both "missing" AND "cross-tenant denied"** — never 403 for cross-tenant (prevents existence leak). Repository enforces this; route adapters never see the difference.
 - **`requestId`:** generated per request, logged in every line emitted during that request, and echoed in `meta.requestId`.
 
