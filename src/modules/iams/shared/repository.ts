@@ -1,18 +1,20 @@
 // IAMS repository — DB inserts/queries for the module. Pure data access.
-// All multi-row business operations are passed a `tx` (caller controls the
-// transaction boundary, so a future caller can compose this with other
-// repository calls in the same transaction).
 //
-// Why no `db.transaction` inside the repo: it would hide the transaction
-// boundary from callers, making composition (e.g. "do signup AND emit an
-// outbox event atomically") impossible without ripping the function apart.
+// Transactions on neon-http: Drizzle's `db.transaction(cb)` is NOT
+// supported on this driver — it throws "No transactions support in
+// neon-http driver". The correct API is `db.batch([q1, q2, ...])` which
+// queues an array of prebuilt queries and runs them as a single server-
+// side transaction (Neon's `sql.transaction([...])` under the hood). Same
+// atomicity (BEGIN/COMMIT on the server); no callback/sequential
+// awaiting. Caller pre-computes everything (UUIDs, hashes) so each query
+// is self-contained.
 //
 // Error translation: unique-violation on `users_email_uidx` becomes
 // EmailAlreadyUsed. All other DB errors bubble unchanged — http.ts will
 // log them and respond Internal.
 
-import { sql } from 'drizzle-orm';
-import type { Tx } from '@/lib/db';
+import { eq, sql } from 'drizzle-orm';
+import { db } from '@/lib/db';
 import { EmailAlreadyUsed } from './errors';
 import {
   authMethods,
@@ -23,9 +25,10 @@ import {
 } from './schema';
 
 // ─── insertSignupBundle ───────────────────────────────────────────
-// The 5-row insert at the heart of signupAsOwner. Caller pre-generates
-// all UUIDs so this can run inside Neon's HTTP transaction (which batches
-// queries into one roundtrip and cannot chain RETURNING values).
+// The 5-row insert at the heart of signupAsOwner. Uses db.batch (Neon
+// HTTP transaction): the 5 inserts are queued upfront and sent as one
+// atomic BEGIN/COMMIT round-trip. All FKs resolve via pre-generated
+// UUIDs the caller supplies.
 
 export interface InsertSignupBundleArgs {
   // Pre-generated IDs (so each insert is self-contained inside the tx batch).
@@ -62,73 +65,77 @@ export interface InsertSignupBundleResult {
 }
 
 export async function insertSignupBundle(
-  tx: Tx,
   args: InsertSignupBundleArgs,
 ): Promise<InsertSignupBundleResult> {
+  const insertUser = db
+    .insert(users)
+    .values({ id: args.userId, email: args.email, name: args.name })
+    .returning();
+  const insertTenant = db
+    .insert(tenants)
+    .values({
+      id: args.tenantId,
+      name: args.businessName,
+      businessType: args.businessType,
+    })
+    .returning();
+  const insertMembership = db
+    .insert(tenantMemberships)
+    .values({
+      id: args.membershipId,
+      userId: args.userId,
+      tenantId: args.tenantId,
+      role: 'owner',
+    })
+    .returning();
+  const insertAuthMethod = db
+    .insert(authMethods)
+    .values({
+      id: args.authMethodId,
+      userId: args.userId,
+      type: 'email',
+      secretHash: args.secretHash,
+    })
+    .returning();
+  const insertSession = db
+    .insert(sessions)
+    .values({
+      id: args.sessionId,
+      userId: args.userId,
+      activeMembershipId: args.membershipId,
+      tokenHash: args.tokenHash,
+      expiresAt: args.sessionExpiresAt,
+      ip: args.ip ?? null,
+      userAgent: args.userAgent ?? null,
+    })
+    .returning();
+
+  let results;
   try {
-    const [user] = await tx
-      .insert(users)
-      .values({
-        id: args.userId,
-        email: args.email,
-        name: args.name,
-      })
-      .returning();
-    if (!user) throw new Error('insertSignupBundle: users insert returned no row');
-
-    const [tenant] = await tx
-      .insert(tenants)
-      .values({
-        id: args.tenantId,
-        name: args.businessName,
-        businessType: args.businessType,
-      })
-      .returning();
-    if (!tenant) throw new Error('insertSignupBundle: tenants insert returned no row');
-
-    const [membership] = await tx
-      .insert(tenantMemberships)
-      .values({
-        id: args.membershipId,
-        userId: args.userId,
-        tenantId: args.tenantId,
-        role: 'owner',
-      })
-      .returning();
-    if (!membership) throw new Error('insertSignupBundle: memberships insert returned no row');
-
-    const [authMethod] = await tx
-      .insert(authMethods)
-      .values({
-        id: args.authMethodId,
-        userId: args.userId,
-        type: 'email',
-        secretHash: args.secretHash,
-      })
-      .returning();
-    if (!authMethod) throw new Error('insertSignupBundle: auth_methods insert returned no row');
-
-    const [session] = await tx
-      .insert(sessions)
-      .values({
-        id: args.sessionId,
-        userId: args.userId,
-        activeMembershipId: args.membershipId,
-        tokenHash: args.tokenHash,
-        expiresAt: args.sessionExpiresAt,
-        ip: args.ip ?? null,
-        userAgent: args.userAgent ?? null,
-      })
-      .returning();
-    if (!session) throw new Error('insertSignupBundle: sessions insert returned no row');
-
-    return { user, tenant, membership, authMethod, session };
+    results = await db.batch([
+      insertUser,
+      insertTenant,
+      insertMembership,
+      insertAuthMethod,
+      insertSession,
+    ] as const);
   } catch (err) {
     if (isEmailUniqueViolation(err)) {
       throw new EmailAlreadyUsed(args.email);
     }
     throw err;
   }
+
+  const [userRows, tenantRows, membershipRows, authMethodRows, sessionRows] = results;
+  const user = userRows[0];
+  const tenant = tenantRows[0];
+  const membership = membershipRows[0];
+  const authMethod = authMethodRows[0];
+  const session = sessionRows[0];
+  if (!user || !tenant || !membership || !authMethod || !session) {
+    throw new Error('insertSignupBundle: one or more inserts returned no row');
+  }
+  return { user, tenant, membership, authMethod, session };
 }
 
 // ─── Error inspection ─────────────────────────────────────────────
@@ -155,11 +162,54 @@ function isEmailUniqueViolation(err: unknown): boolean {
 // repository has a tested lookup primitive ready for Pass 2's signin.
 // Case-insensitive — mirrors the unique index on lower(email).
 
-export async function findUserByEmailLower(tx: Tx, email: string) {
-  const rows = await tx
+export async function findUserByEmailLower(email: string) {
+  const rows = await db
     .select()
     .from(users)
     .where(sql`lower(${users.email}) = lower(${email})`)
     .limit(1);
   return rows[0] ?? null;
+}
+
+// ─── findSessionByTokenHash ───────────────────────────────────────
+// Looks up a live session row by the SHA256 of the cookie's raw token.
+// Joins user + (optional) membership + (optional) tenant so callers
+// don't have to make follow-up queries.
+//
+// "Live" = not expired. Sessions past expires_at are filtered out at
+// the query layer so a stale cookie can't impersonate a recently
+// expired session.
+//
+// Uses `db` directly (no tx) because this runs on every authenticated
+// request — calling-side transactions would be wasteful overhead.
+
+export interface SessionLookup {
+  session: typeof sessions.$inferSelect;
+  user: typeof users.$inferSelect;
+  membership: typeof tenantMemberships.$inferSelect | null;
+  tenant: typeof tenants.$inferSelect | null;
+}
+
+export async function findSessionByTokenHash(tokenHash: string): Promise<SessionLookup | null> {
+  const rows = await db
+    .select({
+      session: sessions,
+      user: users,
+      membership: tenantMemberships,
+      tenant: tenants,
+    })
+    .from(sessions)
+    .innerJoin(users, eq(users.id, sessions.userId))
+    .leftJoin(tenantMemberships, eq(tenantMemberships.id, sessions.activeMembershipId))
+    .leftJoin(tenants, eq(tenants.id, tenantMemberships.tenantId))
+    .where(sql`${sessions.tokenHash} = ${tokenHash} AND ${sessions.expiresAt} > now()`)
+    .limit(1);
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    session: row.session,
+    user: row.user,
+    membership: row.membership ?? null,
+    tenant: row.tenant ?? null,
+  };
 }

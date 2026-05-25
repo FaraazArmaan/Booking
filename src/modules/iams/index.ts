@@ -21,3 +21,7 @@ export {
 
 export type { SignupAsOwnerResult, BusinessType } from './shared/types';
 export { BUSINESS_TYPES } from './shared/types';
+
+// Session read — no auth/role check, just "who is the current request."
+// Pass 2's me() will be a thin wrapper around this with role-shaped output.
+export { getSession, type CurrentSession } from './shared/get-session';

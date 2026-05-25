@@ -1,15 +1,18 @@
 import pino, { type Logger as PinoLogger } from 'pino';
 import { env } from './env';
 
-// Pretty in dev for readability; JSON in prod for log aggregators.
-// Per-request loggers are created in src/lib/http.ts via logger.child({requestId})
-// so every log line emitted during a request can be correlated.
+// Per-request loggers are created in src/lib/http.ts via
+// logger.child({requestId}) so every log line emitted during a request
+// can be correlated.
+//
+// IMPORTANT: no `transport` config. pino-pretty uses a worker thread
+// that Next.js's bundler does not include, which crashes every request
+// with `Cannot find module .../vendor-chunks/lib/worker.js`. In dev,
+// pipe stdout through `pino-pretty` on the command line if you want
+// colorized output, e.g. `pnpm dev | pino-pretty`. In prod, JSON is the
+// correct shape for log aggregators anyway.
 export const logger = pino({
   level: env.NODE_ENV === 'production' ? 'info' : 'debug',
-  transport:
-    env.NODE_ENV === 'development'
-      ? { target: 'pino-pretty', options: { colorize: true, translateTime: 'SYS:HH:MM:ss' } }
-      : undefined,
 });
 
 // Use this type when accepting an injected logger in service code, so the

@@ -128,9 +128,9 @@ listMembersOfTenant(tenant_id, filters) → [User + role]
 **Scope today:** Schema + the capabilities above + admin seed script.
 **Deferred:** Person/Hybrid wiring, audit log, impersonation, soft-delete.
 
-**Status (2026-05-25, Pass 1 mid-flight — last commit pending #11):**
+**Status (2026-05-25, Pass 1 mid-flight — signup vertical slice operational):**
 
-Schema absorption is **complete** and **migrated to Drizzle**. Foundation locked (`docs/foundation.md`) plus 5-pass plan (D16) and UI/role-gating decisions (D17, L1-L3). Pass 1 (signupAsOwner) is **6 of 10 tasks done**.
+Schema absorption is **complete** and **migrated to Drizzle**. Foundation locked (`docs/foundation.md`) plus 5-pass plan (D16) and UI/role-gating decisions (D17, L1-L3). Pass 1 (signupAsOwner) is **8 of 10 tasks done**; remaining work is `seed-admin` + the formal Vitest test suite + the architect-driven Pass-1 review.
 
 | Task | Status | Commit |
 |---|---|---|
@@ -139,71 +139,62 @@ Schema absorption is **complete** and **migrated to Drizzle**. Foundation locked
 | #8  Drizzle schema mirroring current Neon tables | ✓ | `263ac71` |
 | #9  drizzle-kit migration + parity check + Neon cutover | ✓ | `9231111` |
 | #10 src/lib/ scaffolding (db, errors, http, session, factories) | ✓ | `0dd4dbe` |
-| #11 IAMS facade + signupAsOwner service + policies | ✓ | pending commit |
-| #12 signup route adapter (`app/api/v1/auth/signup`) | ⊠ next | — |
-| #14 signup form UI + placeholder owner dashboard | ⊠ blocked on #12 | — |
-| #15 seed-admin script | ⊠ blocked on #10 | — |
-| #13 port 25 invariants + 6 must-pass signup tests to Vitest | ⊠ blocked on #14, #15 | — |
+| #11 IAMS facade + signupAsOwner service + policies | ✓ | `24125a0` |
+| #12 signup route adapter (`app/api/v1/auth/signup`) | ✓ | `252d84c` |
+| #14 signup form UI + placeholder owner dashboard + driver fix | ✓ | pending |
+| #15 seed-admin script | ⊠ next | — |
+| #13 port 25 invariants + 6 must-pass signup tests to Vitest | ⊠ blocked on #15 | — |
 | #16 manual e2e demo + acceptance review (Pass-1 gate) | ⊠ blocked on #13 | — |
 
 **Decisions resolved during #11 (2026-05-25):**
 - Password rules: length-only, min 8 / max 128. Centralized in `src/modules/iams/shared/policies.ts` (`assertPasswordStrength`).
 - Session echo in response body: metadata only (`{session: {id, expiresAt}}`). Raw token lives ONLY in the httpOnly cookie. Narrowed Foundation §3 wording inline.
 - `businessType`: closed Zod enum `store|doctor|restaurant|salon|other` (constant `BUSINESS_TYPES` in `src/modules/iams/shared/types.ts`). DB column stays open `text` — adding a value is a constant edit, no migration.
-- Tx FK strategy: app-side pre-generated UUIDs via `crypto.randomUUID()`. Lets Neon's HTTP transaction batch all 5 inserts into one roundtrip without needing CTE chaining.
 - Platform `src/lib/errors.ts` base classes widened `code` from inferred-literal to `code: string` so module-specific subclasses (`EmailAlreadyUsed extends ConflictError`, etc.) can override.
 
-**Current repo state (verified):**
-- `pnpm typecheck` / `pnpm lint` / `pnpm exec drizzle-kit check` all clean.
-- Neon `dev` branch holds the 6 IAMS tables + `drizzle.__drizzle_migrations` (1 row: `0000_initial`). Behavioral parity: 25/25 invariants pass against the drizzle-applied schema (run `psql "$NEON_DEV_URL" -f migrations/tests/invariants.sql` to re-verify).
-- `.env` has both `NEON_DEV_URL` and `SESSION_SECRET` (64-char base64; required by `src/lib/session.ts`).
-- `pnpm dev` boots; root page at `/` is a placeholder.
+**Decisions / bugs resolved during #12+#14 (2026-05-25 — flagged here so the next session doesn't re-trip):**
+- **Success status code:** 200 (not 201). Defer 201 + Location until `/api/v1/users/:id` exists.
+- **Client IP source:** `x-forwarded-for` first hop, Netlify-edge pattern. Helper `getClientIp` lives in the route file; promote to `src/lib/` on the second consumer.
+- **Form submission mechanism:** client-side `fetch` to `/api/v1/auth/signup`, not a Server Action. Honors D10 (headless modules — UI is just one consumer; mobile/WhatsApp/etc. hit the same endpoint).
+- **Placeholder owner dashboard:** reads the session via `getSession` so the manual demo visually proves the full cookie → DB → render chain. Pass 2 will replace it.
+- **🐛 #10 bug — pino transport crashed every API request.** `src/lib/pino.ts` used `transport: pino-pretty` in dev, which spawns a worker thread Next.js's bundler does NOT include → `Cannot find module .../vendor-chunks/lib/worker.js` → 500s. **Fixed:** dropped the transport; pino writes JSON to stdout. In dev pipe through `pnpm dev | pino-pretty` if you want colors.
+- **🐛 #10 bug — `db.transaction(cb)` is NOT supported on Drizzle's neon-http driver.** Calling it throws `"No transactions support in neon-http driver"`. The previous comment in `src/lib/db.ts` claiming it batches into one round-trip was wrong. **Fixed:** repository now uses `db.batch([q1, q2, q3, q4, q5])`. Same atomicity (Neon's `sql.transaction([...])` → real BEGIN/COMMIT), but queries are an array, not a callback. Pre-computed UUIDs (already in plan) made this a one-shape-shift refactor. `src/lib/db.ts` comment now documents the limitation and points at neon-serverless (WebSocket) as the escape hatch if we ever need callback transactions.
+- **IAMS facade gained `getSession`** — read the request cookie, verify signature, hash, JOIN sessions+users+memberships+tenants, return live row or null. Reused by the placeholder dashboard now, by Pass 2's `me()` later.
 
-**Files that exist:**
-- `src/modules/iams/shared/schema.ts` — Drizzle definitions for the 6 IAMS tables
-- `db/schema.ts` — aggregator re-export
-- `db/migrations/0000_initial.sql` + meta — applied, recorded
-- `src/lib/{db,env,errors,http,session,pino,test-factories}.ts` — platform scaffolding
-- `scripts/migrate.ts` — drizzle neon-http migrator runner (`pnpm db:migrate`)
-- `app/{layout,page}.tsx` — minimal Next.js root
-- `migrations/tests/invariants.sql` — preserved until #13 ports them to Vitest
+**Current repo state (verified at 2026-05-25 end-of-day):**
+- `pnpm typecheck` / `pnpm lint` / `pnpm exec drizzle-kit check` all clean (1 pre-existing eslint warning in `.remember/tmp/last-ndc.ts` — not in source tree, ignore).
+- Neon `dev` branch holds the 6 IAMS tables + `drizzle.__drizzle_migrations`. Smoke-test rows from today's run are in there (search `users.email LIKE 'smoke-%'` if you want to clean up).
+- 25/25 invariants still pass (`psql "$NEON_DEV_URL" -f migrations/tests/invariants.sql | grep -c 'PASS:'`).
+- `.env` has both `NEON_DEV_URL` and `SESSION_SECRET`.
+- **End-to-end signup verified** via curl against the dev server:
+  - Happy path → HTTP 200, `Set-Cookie: exsol_session=…; HttpOnly; SameSite=lax`, envelope `{data: {user, tenant, membership, session: {id, expiresAt}}, meta: {requestId}}` (NO `rawToken` in body — L2 holds).
+  - Duplicate email → HTTP 409, `{error: {code: "EmailAlreadyUsed", message, details: {email}}}`.
+  - Short password → HTTP 400, `{error: {code: "Validation", details: {issues: [Zod issue with path:['password']]}}}`.
 
-**Files that don't exist yet (Pass 1 remaining work):**
+**Files added today (Pass 1 work):**
+- `src/modules/iams/shared/{errors,types,policies,repository,get-session}.ts`
+- `src/modules/iams/owner/signup-as-owner.ts`
+- `src/modules/iams/index.ts` (D14 facade — exports `signupAsOwner`, `signupAsOwnerSchema`, `getSession`, `BUSINESS_TYPES` + types)
 - `app/api/v1/auth/signup/route.ts`
-- `app/(auth)/signup/page.tsx` + `app/(owner)/dashboard/page.tsx`
-- `scripts/seed-admin.ts`
-- Any `*.test.ts` integration / unit / e2e files
+- `app/(auth)/signup/page.tsx` (client form)
+- `app/(owner)/dashboard/page.tsx` (placeholder server-rendered dashboard)
 
-**Files added in #11 (verified `pnpm typecheck` + `pnpm lint` clean):**
-- `src/modules/iams/shared/errors.ts` — `EmailAlreadyUsed`, `WeakPassword`, `InvalidCredentials`, `SessionExpired`, `OAuthProviderError`, `TenantRequired`
-- `src/modules/iams/shared/types.ts` — `BUSINESS_TYPES` const + row aliases + `SignupAsOwnerInput`/`Result`
-- `src/modules/iams/shared/policies.ts` — `canPerform` (signup→true), `assertPasswordStrength`, length constants
-- `src/modules/iams/shared/repository.ts` — `insertSignupBundle(tx, args)` (5-row atomic insert with 23505 → `EmailAlreadyUsed` translation), `findUserByEmailLower(tx, email)`
-- `src/modules/iams/owner/signup-as-owner.ts` — the service (Zod schema + service function)
-- `src/modules/iams/index.ts` — D14 facade, exports only `signupAsOwner`/`signupAsOwnerSchema`/`BUSINESS_TYPES` + types
+**Files still missing for Pass-1 closure:**
+- `scripts/seed-admin.ts` (#15)
+- `tests/e2e/signup.test.ts` + co-located unit tests (#13 — 6 must-pass scenarios from Foundation §7)
 
 **Next-session resume sequence — execute strictly in order:**
-1. **Re-orient:** read `docs/foundation.md` (the contract) and the most recent commits (`git log --oneline -10`).
-2. **Sanity check the current state:**
+1. **Re-orient:** `git log --oneline -10`; re-read `docs/foundation.md` (§3 session-echo wording was narrowed today); skim the "Decisions / bugs resolved" bullets above so you don't re-trip the pino-transport or db.transaction landmines.
+2. **Sanity check:**
    ```bash
    cd ~/Code/exsol
    pnpm typecheck && pnpm lint && pnpm exec drizzle-kit check
    set -a && . ./.env && set +a
    psql "$NEON_DEV_URL" -f migrations/tests/invariants.sql 2>&1 | grep -c 'PASS:'   # expect 25
    ```
-3. **Start Task #11 — IAMS service.** Write the module in this order:
-   - `src/modules/iams/shared/errors.ts` — module-specific subclasses: `EmailAlreadyUsed extends ConflictError`, `WeakPassword extends ValidationError`, `InvalidCredentials extends UnauthenticatedError`, `SessionExpired extends UnauthenticatedError`, `OAuthProviderError extends BadRequestError`, `TenantRequired extends BadRequestError`.
-   - `src/modules/iams/shared/types.ts` — exported domain types (`SignupAsOwnerInput`, `SignupAsOwnerResult`, etc.).
-   - `src/modules/iams/shared/policies.ts` — `canPerform(me, action)` stub (signup → always true for now); this is the single source of truth that Pass 5 UI will reuse.
-   - `src/modules/iams/shared/repository.ts` — minimal: just the inserts signup needs, tenant-scoped where applicable (none for signup, but the pattern starts here).
-   - `src/modules/iams/owner/signup-as-owner.ts` — the service. Zod schema for input → password strength check → `db.transaction([insert user, tenant, membership, authMethod, session]) returning everything` → return `{user, tenant, membership, session}`.
-   - `src/modules/iams/index.ts` — facade. **Export ONLY `signupAsOwner` and the types its caller needs.** Anything else stays internal.
-4. **Continue to #12, #14, #15, #13, #16** in dependency order (see task list). Don't start Pass 2 until #16 (architect manual demo) passes.
-
-**Three open decisions that signupAsOwner will surface:**
-- **Password strength rules**: I've defaulted to `min 8 / max 128` (no complexity rules — modern best practice). Revise in `src/modules/iams/shared/policies.ts` if you want stricter or want zxcvbn.
-- **`signupAsOwner` returns the session token, but does the client get the raw token or just the cookie?** Foundation §3 says "session in cookie AND echoed in response body" — the body echo needs to be the raw token (so the client knows what it is) or just the session id? Going with: cookie carries the signed token; body echoes `{session: {id, expiresAt}}` (id only, never the raw token in the JSON body — leaking it there defeats httpOnly). Confirm or revise when reviewing #11.
-- **`businessType` Zod enum or open string?** D1 says Listings are typed; schema has it as open `text`. I'll Zod-validate against a known set (`store|doctor|restaurant|salon|other`) so the signup form has a dropdown; "other" + free-text expansion is a future story.
+3. **Task #15 — seed-admin script.** `scripts/seed-admin.ts` invoked via `pnpm seed:admin`. Uses `makeAdmin` from `src/lib/test-factories.ts` (already wired). Idempotent (check `findUserByEmailLower` first; no-op if the admin exists). Requires env: `ADMIN_EMAIL`, `ADMIN_NAME`, `ADMIN_PASSWORD`. Logs the inserted user + membership ids.
+4. **Task #13 — port 25 invariants + 6 must-pass signup tests to Vitest.** Foundation §7 has the must-pass list verbatim. Use per-test transaction rollback (Foundation §5). The 25 SQL invariants in `migrations/tests/invariants.sql` should each become a Vitest case in `src/modules/iams/shared/schema.int.test.ts`.
+5. **Task #16 — manual end-to-end demo + Pass-1 review** (Foundation §14). Open browser → `/signup` → fill form → submit → land on `/dashboard` with the welcome message → confirm session cookie in devtools → inspect new rows in Neon dashboard. Then write your acceptance note before starting Pass 2.
 
 ---
 

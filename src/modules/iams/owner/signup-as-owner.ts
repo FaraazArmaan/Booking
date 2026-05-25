@@ -16,7 +16,6 @@
 import { randomUUID } from 'node:crypto';
 import { hash as argonHash } from '@node-rs/argon2';
 import { z } from 'zod';
-import { db } from '@/lib/db';
 import { ForbiddenError } from '@/lib/errors';
 import {
   generateToken,
@@ -93,25 +92,24 @@ export async function signupAsOwner(
   const tokenHash = hashToken(rawToken);
   const sessionExpiresAt = new Date(Date.now() + SESSION_DURATION_MS);
 
-  // 5. The atomic insert. Throws EmailAlreadyUsed on the lower(email) clash.
-  const bundle = await db.transaction(async (tx) =>
-    insertSignupBundle(tx, {
-      userId,
-      tenantId,
-      membershipId,
-      authMethodId,
-      sessionId,
-      email: input.email,
-      name: input.name,
-      businessName: input.businessName,
-      businessType: input.businessType,
-      secretHash,
-      tokenHash,
-      sessionExpiresAt,
-      ip: ctx.ip ?? null,
-      userAgent: ctx.userAgent ?? null,
-    }),
-  );
+  // 5. The atomic insert (db.batch is Neon HTTP's BEGIN/COMMIT transaction).
+  //    Throws EmailAlreadyUsed on the lower(email) clash.
+  const bundle = await insertSignupBundle({
+    userId,
+    tenantId,
+    membershipId,
+    authMethodId,
+    sessionId,
+    email: input.email,
+    name: input.name,
+    businessName: input.businessName,
+    businessType: input.businessType,
+    secretHash,
+    tokenHash,
+    sessionExpiresAt,
+    ip: ctx.ip ?? null,
+    userAgent: ctx.userAgent ?? null,
+  });
 
   // 6. Return public result. `session` is metadata only; `rawToken` is for
   //    the cookie and is intentionally separate from the session object so
