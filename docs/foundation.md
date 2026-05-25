@@ -183,3 +183,141 @@ The handoff's decisions table should be updated to add D14/D15 with these justif
 **When in doubt, the architect (user) owns design decisions. Ask before defaulting.**
 
 If a future request seems to violate any rule above (e.g., "just add a `try/catch` in the route", "skip `/api/v1/` for this one"), surface the conflict explicitly rather than complying silently.
+
+---
+
+## 10. UI invariants (locked: L1, L2, L3)
+
+### L1 — ONE signin page for ALL roles
+Single route: `app/(auth)/signin/page.tsx`. Identical form (email + password OR Google). Server-side routing decides destination *after* successful signin based on the User's memberships:
+
+| User has | Lands on |
+|---|---|
+| `role=admin` membership | `/(admin)/dashboard` |
+| Exactly one (non-admin) membership | That role's dashboard |
+| 2+ memberships | `/(auth)/choose-shop` (shop-switcher per D13) |
+
+**Do NOT build separate signin pages per role.** A single endpoint reveals nothing about the user's role to an unauthenticated attacker; per-role URLs leak role membership by probing.
+
+### L2 — Passwords NEVER displayed in plaintext (UI or API)
+Argon2id is one-way. Even the admin cannot view a user's password. The Account Management UI displays:
+- `🔑 Password set` / `Not set` badge (status, not value)
+- `Send reset link` button (issues one-time token, emails user)
+- Admin-only `Generate temp password` (random; user must change on next signin)
+
+Same rule for any credential — Google linkage shows `🔵 Linked` badge + `Unlink` button; never any token/secret.
+
+### L3 — ONE Account Management React component, scoped at the data layer by session
+Same component renders all five role views correctly because the *repository* returns differently-scoped rows based on the session's role:
+
+| Session role | Sees |
+|---|---|
+| `admin` | All tenants + all members |
+| `owner` | Own tenant + members below them (manager/employee/customer) |
+| `manager` | Own tenant + employees below them + customers (cannot touch owner) |
+| `employee` | Only their own profile |
+| `customer` | Only their own profile |
+
+**Do NOT build five separate pages.** The whole point is that the repository's tenant- and role-scoping primitives mean the UI doesn't have to know the difference.
+
+---
+
+## 11. Pass plan (strictly sequential)
+
+**Do NOT begin Pass N until Pass N-1 is green on its must-pass tests AND the user has reviewed.**
+
+### Pass 1 — signup only (per D15)
+- **Capability:** `signupAsOwner()` — single transaction creating Tenant + User + TenantMembership(role=owner) + AuthMethod(email) + Session
+- **Routes:** `POST /api/v1/auth/signup`; `app/(auth)/signup/page.tsx`
+- **UI:** signup form (email, password, name, businessName, businessType) → on success, redirect to placeholder `/(owner)/dashboard`
+- **Must-pass:** the 6 tests in §7
+- **Admin access during Pass 1:** `scripts/seed-admin.ts` only — no live admin signin yet
+- **DO NOT BUILD:** signin, signout, me, OAuth, admin dashboard, settings, account management, password reset, shop-switcher. They live in Passes 2–5.
+
+### Pass 2 — signin + session lifecycle
+- **Capabilities:** `signin`, `signinWithGoogle`, `signout`, `me`, `switchTenant`
+- **Routes:** `POST /api/v1/auth/signin`, `/signin-google`, `/signout`; `GET /api/v1/auth/me`; `POST /api/v1/sessions/switch`
+- **UI:** `app/(auth)/signin/page.tsx`; `app/(auth)/choose-shop/page.tsx`. Server-side routing per L1.
+- **Must-pass additions:**
+  - **Enumeration test** — signin with non-existent email returns byte-identical response to wrong-password
+  - **Membership-pinning test** — created Session carries the right `active_membership_id`
+  - **switchTenant rescopes queries** — after switch, queries return rows from the new tenant only
+
+### Pass 3 — admin views (read-only)
+- **Capabilities:** `admin.listAllTenants()`, `admin.listMembersOfTenant(tenantId)`
+- **Routes:** `GET /api/v1/tenants`, `GET /api/v1/tenants/[id]/members`
+- **UI:**
+  - `app/(admin)/dashboard/page.tsx` — shop list with quickview
+  - `app/(admin)/settings/accounts/page.tsx` — all-shops summary
+  - `app/(admin)/settings/accounts/[tenantId]/page.tsx` — per-shop accordion (Owner row expanded by default; Managers section expandable; Employees nested under each manager; Customers section at bottom)
+- **Must-pass additions:**
+  - Admin can see all tenants
+  - Cross-tenant 404 (request to nonexistent or other-tenant resource returns 404, not 403)
+
+### Pass 4 — account management (write)
+- **Capabilities:** `admin.addMember`, `admin.removeMember`, `admin.changeRole`, `admin.resetPassword` (issues one-time reset token, sends email), `admin.unlinkAuthMethod`
+- **Routes:** `POST/DELETE /api/v1/tenants/[id]/members`, `POST /api/v1/users/[id]/reset-password`
+- **UI:** ADD button (top-right of per-shop page) and per-row delete (X icon) active on `app/(admin)/settings/accounts/[tenantId]`
+- **Must-pass additions:**
+  - Password-reset state machine — token issued → used → consumed; second use rejected
+  - Cannot-promote-above-self
+  - Cannot-delete-self
+
+### Pass 5 — same Account Management UI for owner/manager/employee/customer
+- **Routes:** same `/settings/accounts` page mounted under `/(owner)/`, `/(manager)/`, etc. **Single component, different data scope per session role** (L3).
+- **Must-pass additions:**
+  - Owner X cannot see/edit Owner Y's tenant
+  - Manager X cannot CRUD Manager Y at same tenant
+  - Employee/Customer sees only own profile
+
+---
+
+## 12. UI folder layout (per D17)
+
+UI components are role-bucketed mirroring backend D12:
+
+```
+app/(auth)/                     signin, signup, choose-shop pages
+app/(admin)/                    admin-only routes (layout enforces role)
+app/(owner)/                    owner-grouped routes
+app/(manager)/                  manager-grouped routes
+app/(employee)/                 employee-grouped routes
+app/(customer)/                 customer-grouped routes
+
+app/_components/admin/          admin-only UI components
+app/_components/owner/          owner-only UI components
+app/_components/manager/        manager-only UI components
+app/_components/employee/       employee-only UI components
+app/_components/customer/       self-service UI components (reusable bottom-up)
+app/_components/shared/         buttons, modals, accordions, layouts
+```
+
+---
+
+## 13. Role-gated rendering (per D17)
+
+- Pages import `canPerform` from `src/modules/iams/shared/policies`.
+- Render containers **ONLY if** `canPerform(me, action)` returns `true`.
+- **HIDE entirely** when role-gated. Do NOT show greyed-out role-restricted UI (a greyed button leaks that the feature exists for *someone*).
+- **GREY-OUT** only for situational blocks (rate limit, missing prerequisite, awaiting another action). Different semantic.
+- `canPerform` is the single source of truth: **same function used by UI AND service**. The service authoritatively rejects unauthorized calls — UI gating is decoration.
+
+---
+
+## 14. Operational discipline
+
+- **"Pass N done"** requires all three:
+  1. All Pass-N must-pass tests green (`vitest run` exits 0)
+  2. Manual end-to-end demo of the pass's user-visible flow succeeds (browser test, devtools cookie inspection, Neon row verification)
+  3. User has reviewed
+- **Do NOT silently begin Pass N+1.** Stop, report, wait for the user's spec for the next pass.
+- **When in doubt about a UI decision** (copy, color, layout granularity): STOP and ask.
+- **When in doubt about an architectural decision:** STOP and ask.
+
+**Pass 1 acceptance criteria, concretely:**
+- Clean signup creates exactly 1 row each in Tenant, User, TenantMembership, AuthMethod, Session — all in a single transaction (any failure rolls back all).
+- httpOnly + Secure + SameSite=Lax cookie set with session token; same token echoed in response body (per §3).
+- Response envelope matches `{ data: {...}, meta: { requestId, ... } }` (per §3).
+- Second signup with same email returns 409 `EmailAlreadyUsed`.
+- All 6 must-pass tests green (`vitest run`).
+- Manual: open browser, fill form, click submit, land on placeholder dashboard, see session cookie in devtools, confirm new rows in Neon dashboard.
