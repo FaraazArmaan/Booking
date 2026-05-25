@@ -27,8 +27,8 @@ E (ExSol) is a multi-tenant platform that **collects each client business's prod
 | # | Decision | Why |
 |---|---|---|
 | D1 | **Listings, not Products.** Listings are typed: `sellable` / `bookable` / `display-only`. Universal fields (name, photos, description, category, `client_id`) + type-specific fields. | A portfolio piece is not a product. Flat "Product" model breaks for Portfolio + Booking sites. |
-| D2 | **One `User` table typed by `role`** — not four. Roles: `admin`, `owner`, `manager`, `employee`, `customer`. | Same shape, different permissions. Four tables = 4× bugs. |
-| D3 | **Hard tenant isolation (Option A).** Each shop's customers are scoped to that shop. Every Customer/Employee/Booking/Resource row carries `tenant_id`; all queries auto-filter on it. | Chosen for simplicity + GDPR cleanliness over Hybrid. (See Open Question O1 below — boss must confirm strategic intent.) |
+| D2 | **One `User` table for identity; role lives on `TenantMembership`** (not on User). Roles: `admin`, `owner`, `manager`, `employee`, `customer`. | Same human can hold different roles at different tenants (Owner of Shop A, Manager at Shop B). Role is a property of the *relationship*, not of the person. |
+| D3 | **Hard tenant isolation (Option A) + TenantMembership for users.** Tenant-scoped rows (Booking, Resource, AvailabilityRule, AuthMethod usage) carry `tenant_id` and auto-filter. Users are NOT tenant-scoped directly: a `User` is a human; a `TenantMembership(user_id, tenant_id, role)` is the join. One human can have many memberships (an Owner who runs two shops; a Manager who works at two). The active session pins exactly one TenantMembership; all tenant-scoped queries auto-filter on that membership's `tenant_id`. | Pure flat `User.tenant_id` breaks the moment one human relates to more than one shop, which the boss has stated is a near-term reality. Junction table accommodates it without schema surgery later. |
 | D4 | **Booking flow: slot-first, then sign-in, then optional payment.** | Conversion UX; industry standard (Calendly, OpenTable). |
 | D5 | **No "ghost user."** Booking has nullable `user_id` until sign-in attaches it. | Simpler than creating fake users; one nullable FK. |
 | D6 | **Slot locking via DB constraint:** `UNIQUE (resource_id, starts_at)` on confirmed bookings. | DB-level prevents race conditions under concurrency. |
@@ -38,6 +38,7 @@ E (ExSol) is a multi-tenant platform that **collects each client business's prod
 | D10 | **Headless modules.** Each module exposes API + thin SDK; the ERP web app provides today's UI. | Lets future hosts (mobile, WhatsApp bot, embedded widgets) reuse the same engines. |
 | D11 | **Payment provider: Razorpay** (when implemented). Toggled per-tenant in Owner settings. | User is in India; Razorpay is the local standard. |
 | D12 | **Role-bucketed folder structure across every module.** Inside each module: `{module}/customer/`, `{module}/admin/`, `{module}/owner/`, `{module}/employee/`, `{module}/manager/` (where applicable), plus `{module}/shared/` for cross-role helpers. Migrations are NOT role-bucketed (schema is tenant-scoped, not role-scoped). | Lets modules be combined or hosted side-by-side without naming collisions or layout drift; reading any module feels structurally identical. Added 2026-05-25. |
+| D13 | **Session pins one TenantMembership.** A Session row carries both `user_id` and `active_membership_id`. The repository's tenant-scope guard reads `active_membership_id`. A shop-switcher UI lets multi-shop users (Owners with two shops, cross-shop Managers) re-pin without re-authenticating. | Without this, multi-shop users can't be tenant-scoped at all. Pinning per-session is the standard pattern (Slack workspace switcher, GitHub org switcher). |
 
 ---
 
@@ -56,13 +57,20 @@ Tenant {
   created_at
 }
 
-User {
-  id, tenant_id (FK Tenant; null only for admin role),
-  email (unique within tenant_id),
-  phone, name,
-  role ('admin'|'owner'|'manager'|'employee'|'customer'),
+User {                       -- a human; no tenant_id, no role here
+  id, email (unique globally), phone, name,
   created_at
 }
+
+TenantMembership {           -- the join. One human can have many.
+  id, user_id (FK User), tenant_id (FK Tenant),
+  role ('admin'|'owner'|'manager'|'employee'|'customer'),
+  joined_at,
+  UNIQUE (user_id, tenant_id)
+}
+-- Note: admin membership rows use a special sentinel tenant, OR tenant_id is
+-- nullable for admins only — the migration decides. Recommended: nullable
+-- tenant_id for admin-only rows; CHECK enforces it's null iff role='admin'.
 
 AuthMethod {
   id, user_id (FK User),
@@ -73,7 +81,8 @@ AuthMethod {
 }
 
 Session {
-  id, user_id, token_hash, expires_at,
+  id, user_id, active_membership_id (FK TenantMembership; nullable for admin sessions),
+  token_hash, expires_at,
   ip, user_agent, created_at
 }
 
@@ -85,18 +94,21 @@ Person {  -- ship as empty/unused for now; costs nothing
 ```
 
 **Critical invariant (write into every query layer):**
-> *Every read/write on User, AuthMethod, Booking, Resource, AvailabilityRule MUST filter by the caller's `tenant_id`. No exceptions. Implement as a query-layer middleware so individual queries can't forget.*
+> *Every read/write on tenant-scoped tables (Booking, Resource, AvailabilityRule, AuthMethod, TenantMembership) MUST filter by the active session's `tenant_id` (= the pinned TenantMembership's `tenant_id`). User is NOT tenant-scoped — a User row is global identity; the per-tenant role/permissions live in TenantMembership. Implement tenant-scoping as a repository-layer guard so individual queries cannot forget; the repository's signatures require the tenant.*
 
 **Capabilities (API):**
 ```
 createTenant(name, business_type) → Tenant
-findUserByEmail(tenant_id, email) → User?
+findUserByEmail(email) → User?                     -- global lookup (email is globally unique)
 verifyPassword(user, plaintext) → bool
-createUser(tenant_id, email, hash, role) → User
+createUser(email, hash, name, phone?) → User       -- pure identity; no role/tenant
 linkAuthMethod(user, provider, provider_uid) → ok
+addMembership(user_id, tenant_id, role) → TenantMembership
+revokeMembership(user_id, tenant_id) → ok
+listMemberships(user_id) → [TenantMembership]      -- for the shop-switcher UI
 getUserById(id) → User
 updateProfile(user, fields) → ok
-listUsersByTenant(tenant_id, filters) → [User]
+listMembersOfTenant(tenant_id, filters) → [User + role]
 ```
 
 **Scope today:** Schema + the capabilities above + admin seed script.
