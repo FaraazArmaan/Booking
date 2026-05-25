@@ -114,6 +114,20 @@ listMembersOfTenant(tenant_id, filters) → [User + role]
 **Scope today:** Schema + the capabilities above + admin seed script.
 **Deferred:** Person/Hybrid wiring, audit log, impersonation, soft-delete.
 
+**Status (2026-05-25, mid-absorption):**
+Initial flat-`User` schema was shipped against the Neon `dev` branch (commit `4697b0c`) and 13/13 invariants verified. Boss feedback then triggered the pivot to `User` + `TenantMembership` (commit `504e65a` updated this doc). Migration files **on disk now reflect the new model** — `0002_users.sql` and `0004_sessions.sql` rewritten in place, new `0006_tenant_memberships.sql` added — but are **uncommitted and not yet applied to Neon**. Architect-approved decisions baked in: tenant→membership `ON DELETE RESTRICT`; composite FK `(active_membership_id, user_id)` on sessions; AuthMethod stays user-scoped (no change to `0003`); no DB-layer check for "non-admin sessions require a membership" (deferred to app layer).
+
+**Next-session resume sequence:**
+1. Sanity-read the three migration files (`0002`, `0004`, `0006`) — they exist uncommitted.
+2. Architect resets Neon `dev` branch in browser (Branches → ⋯ → Reset from parent).
+3. Apply all six migrations: `for f in migrations/000*.sql; do psql "$NEON_DEV_URL" -v ON_ERROR_STOP=1 -f "$f"; done`.
+4. Re-run invariant test battery, adapted for the new model — new tests must cover: membership role/admin-iff-null CHECKs, same-user-many-tenants happy path, composite-FK rejection of cross-user membership pinning, tenant-deletion RESTRICTed by memberships.
+5. Single commit capturing the rewrite + test results.
+6. Update Module 2 spec below — signin flow now needs membership selection (find user globally → verify password → load memberships → pin one → create session).
+7. Then language/framework/etc., then Module 1 capability functions.
+
+See memory `module-1-resumption` for the same checklist outside the doc.
+
 ---
 
 ### Module 2 — Login (IAMS)
