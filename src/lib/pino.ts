@@ -1,8 +1,9 @@
-import pino from 'pino';
+import pino, { type Logger as PinoLogger } from 'pino';
 import { env } from './env';
 
 // Pretty in dev for readability; JSON in prod for log aggregators.
-// requestId binding happens per-request in src/lib/http.ts (task #10).
+// Per-request loggers are created in src/lib/http.ts via logger.child({requestId})
+// so every log line emitted during a request can be correlated.
 export const logger = pino({
   level: env.NODE_ENV === 'production' ? 'info' : 'debug',
   transport:
@@ -11,4 +12,6 @@ export const logger = pino({
       : undefined,
 });
 
-export type Logger = typeof logger;
+// Use this type when accepting an injected logger in service code, so the
+// child loggers created in http.ts are assignable too.
+export type Logger = PinoLogger;
